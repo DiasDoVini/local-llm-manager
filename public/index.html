@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local LLM Manager</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Local LLM Manager</h1>
+  <nav id="tabs">
+    <button data-tab="models" class="active">Modelos</button>
+    <button data-tab="sources">Locais</button>
+    <button data-tab="links">Links</button>
+    <button data-tab="dups">Duplicados</button>
+  </nav>
+  <button id="scan" class="primary">Escanear</button>
+</header>
+<div id="stats"></div>
+<main id="view"></main>
+<div id="toast"></div>
+<dialog id="dlg"></dialog>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "local-llm-manager",
+  "version": "0.1.0",
+  "description": "Cataloga modelos de IA locais e cria links entre pastas sem duplicar arquivos",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "node server/cli.js",
+    "desktop": "electron .",
+    "dist": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "local.llm.manager",
+    "productName": "Local LLM Manager",
+    "files": ["electron/**", "server/**", "public/**", "package.json"],
+    "win": { "target": "nsis" }
+  }
+}
