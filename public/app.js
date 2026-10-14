@@ -2,7 +2,7 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtSize = (b) => b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(0) + ' MB';
 
-let state = { sources: [], models: [], links: [], presets: [] };
+let state = { sources: [], models: [], links: [], presets: [], inbox: [] };
 let tab = 'models';
 let filter = { q: '', source: '', format: '', sort: 'name', dir: 1 };
 
@@ -27,12 +27,14 @@ async function load() {
   const logical = state.models.reduce((a, m) => a + m.size, 0);
   $('#stats').innerHTML = `<span><b>${state.models.length}</b> modelos</span><span><b>${fmtSize(physical)}</b> em disco</span>` +
     `<span><b>${fmtSize(Math.max(0, logical - physical))}</b> economizados com links</span><span><b>${state.links.length}</b> links criados</span>`;
+  const n = state.inbox.filter((i) => i.status === 'new').length;
+  $('#badge').textContent = n ? `(${n})` : '';
   render();
 }
 
 function render() {
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-  ({ models: viewModels, sources: viewSources, links: viewLinks, dups: viewDups })[tab]();
+  ({ inbox: viewInbox, models: viewModels, sources: viewSources, links: viewLinks, dups: viewDups })[tab]();
 }
 
 // ---------- Modelos ----------
@@ -57,7 +59,7 @@ function viewModels() {
         ${m.isLink ? '<span class="tag link">symlink</span>' : ''}${m.hardlinked && !m.isLink ? '<span class="tag link">hardlink</span>' : ''}${m.broken ? '<span class="tag bad">quebrado</span>' : ''}
         ${(m.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
         <div class="path">${esc(m.dir)}</div>${m.notes ? `<div class="hint">${esc(m.notes)}</div>` : ''}</td>
-      <td>${esc(m.quant || '—')}</td><td>${esc(m.params || '—')}</td><td class="num">${fmtSize(m.size)}</td>
+      <td>${esc(m.quant || '—')}${m.arch ? ` <span class="tag">${esc(m.arch)}</span>` : ''}</td><td>${esc(m.params || '—')}</td><td class="num">${fmtSize(m.size)}</td>
       <td>${esc(src[m.sourceId] || '')}</td>
       <td class="num"><button data-link="${m.id}" ${m.broken ? 'disabled' : ''}>Criar link…</button> <button data-edit="${m.id}">Notas</button></td></tr>`).join('')}
     </tbody></table>` : `<div class="empty">${state.sources.length ? 'Nenhum modelo encontrado. Clique em Escanear.' : 'Comece cadastrando pastas na aba Locais.'}</div>`}`;
@@ -71,6 +73,22 @@ function viewModels() {
   document.querySelectorAll('[data-edit]').forEach((b) => (b.onclick = () => editDialog(b.dataset.edit)));
 }
 
+// ---------- Novos ----------
+function viewInbox() {
+  const items = state.inbox;
+  $('#view').innerHTML = items.length ? `<div class="bar"><span class="grow hint">Modelos detectados automaticamente em pastas vigiadas. Já estão no catálogo.</span><button id="clr">Limpar lista</button></div>
+    ${items.map((i) => `<div class="card"><div style="display:flex;gap:12px;align-items:center"><div class="grow">
+      <b>${esc(i.name)}</b> ${i.status === 'new' ? '<span class="tag ok">novo</span>' : ''}
+      ${i.info?.arch ? `<span class="tag">${esc(i.info.arch)}</span>` : ''}${i.info?.quant ? `<span class="tag">${esc(i.info.quant)}</span>` : ''}${i.info?.params ? `<span class="tag">${esc(i.info.params)}</span>` : ''}
+      ${i.info?.kind === 'invalid' ? '<span class="tag bad">cabeçalho inválido</span>' : ''}
+      ${i.duplicateOf ? `<span class="tag warn">duplicata de ${esc(i.duplicateOf.path)}</span>` : ''}
+      <div class="path">${esc(i.path)}</div></div>
+      <span class="hint">${fmtSize(i.size)} · ${new Date(i.detectedAt).toLocaleString()}</span>
+      ${i.status === 'new' ? `<button data-seen="${i.id}">Ok</button>` : ''}</div></div>`).join('')}` : '<div class="empty">Nada novo. Quando um modelo terminar de baixar em uma pasta vigiada, ele aparece aqui.</div>';
+  const c = $('#clr'); if (c) c.onclick = guard(async () => { await api('inbox/clear', 'POST'); await load(); });
+  document.querySelectorAll('[data-seen]').forEach((b) => (b.onclick = guard(async () => { await api('inbox/' + b.dataset.seen, 'POST'); await load(); })));
+}
+
 // ---------- Locais ----------
 function viewSources() {
   const known = new Set(state.sources.map((s) => s.path.toLowerCase()));
@@ -80,9 +98,10 @@ function viewSources() {
     <p class="hint">Cada local é uma pasta que o app varre em busca de modelos (.gguf, .safetensors…). Também serve como destino de links — cadastre a pasta de modelos de cada ferramenta (LM Studio, Modly, etc.).</p>
     ${sug.length ? `<div class="card"><b>Detectados neste computador</b>${sug.map((p) => `<div style="margin-top:8px"><button data-preset="${esc(p.path)}" data-label="${esc(p.label)}">+ ${esc(p.label)}</button> <span class="path">${esc(p.path)}</span></div>`).join('')}</div>` : ''}
     ${state.sources.map((s) => `<div class="card"><div style="display:flex;gap:12px;align-items:center"><div class="grow"><b>${esc(s.label)}</b><div class="path">${esc(s.path)}</div></div>
-      <span class="hint">${state.models.filter((m) => m.sourceId === s.id).length} modelos</span><button class="danger" data-rm="${s.id}">Remover</button></div></div>`).join('')}`;
+      <label style="margin:0;display:flex;gap:6px;align-items:center"><input type="checkbox" data-watch="${s.id}" ${s.watch !== false ? 'checked' : ''} style="width:auto"> Vigiar novos downloads</label><span class="hint">${state.models.filter((m) => m.sourceId === s.id).length} modelos</span><button class="danger" data-rm="${s.id}">Remover</button></div></div>`).join('')}`;
   $('#add').onclick = guard(async () => { const p = await pickFolder('Escolha a pasta'); if (p) await addSource(p); });
   document.querySelectorAll('[data-preset]').forEach((b) => (b.onclick = guard(() => addSource(b.dataset.preset, b.dataset.label))));
+  document.querySelectorAll('[data-watch]').forEach((c) => (c.onchange = guard(async () => { await api('sources/' + c.dataset.watch, 'PATCH', { watch: c.checked }); await load(); })));
   document.querySelectorAll('[data-rm]').forEach((b) => (b.onclick = guard(async () => { await api('sources/' + b.dataset.rm, 'DELETE'); await load(); })));
 }
 async function addSource(path, label) {
@@ -184,4 +203,21 @@ async function doScan() {
 }
 $('#scan').onclick = guard(doScan);
 $('#tabs').onclick = (e) => { if (e.target.dataset.tab) { tab = e.target.dataset.tab; guard(async () => render())(); } };
+function listen() {
+  const es = new EventSource('/api/events');
+  es.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.type !== 'model-detected') return;
+    const i = ev.item;
+    toast(`Novo modelo: ${i.name} (${fmtSize(i.size)})${i.duplicateOf ? ' — duplicata!' : ''}`);
+    try {
+      if ('Notification' in window && Notification.permission === 'granted')
+        new Notification('Novo modelo catalogado', { body: `${i.name} · ${fmtSize(i.size)}${i.duplicateOf ? ' · duplicata' : ''}` });
+    } catch {}
+    load();
+  };
+}
+try { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission(); } catch {}
+listen();
+tab = 'models';
 guard(load)();

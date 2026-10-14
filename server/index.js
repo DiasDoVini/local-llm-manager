@@ -4,6 +4,8 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { sniff } = require('./sniff');
+const { createWatcher } = require('./watcher');
 
 const MODEL_EXT = new Set(['.gguf', '.safetensors', '.bin', '.pt', '.pth', '.onnx', '.ckpt', '.ggml', '.mlmodel', '.tflite']);
 const MIN_SIZE = 5 * 1024 * 1024; // ignora arquivos pequenos (configs, tokenizers)
@@ -22,6 +24,7 @@ function presets() {
     { label: 'Hugging Face (cache)', path: path.join(h, '.cache', 'huggingface', 'hub') },
     { label: 'GPT4All', path: path.join(h, 'AppData', 'Local', 'nomic.ai', 'GPT4All') },
     { label: 'Jan', path: path.join(h, 'jan', 'models') },
+    { label: 'Downloads', path: path.join(h, 'Downloads') },
   ].filter((p) => fs.existsSync(p.path));
 }
 
@@ -29,7 +32,7 @@ function presets() {
 function createStore(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, 'catalog.json');
-  let db = { sources: [], models: {}, meta: {}, links: [] };
+  let db = { sources: [], models: {}, meta: {}, links: [], inbox: [] };
   try { db = { ...db, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; } catch {}
   const save = () => fs.writeFileSync(file, JSON.stringify(db, null, 2));
   return { db, save };
@@ -82,21 +85,28 @@ function groupFiles(files) {
   return [...groups.values()];
 }
 
-async function scanAll(store) {
+// Varre um local e substitui no catálogo os modelos que pertencem a ele.
+async function scanSource(store, src) {
   const { db } = store;
   const found = {};
-  for (const src of db.sources) {
+  {
     const files = [];
     await walk(src.path, files);
     for (const g of groupFiles(files)) {
       const mid = id(g.key);
       const size = g.files.reduce((a, f) => a + f.size, 0);
       const first = g.files[0];
+      const prev = db.models[mid];
+      // só lê o cabeçalho de arquivos novos ou alterados
+      const info = prev && prev.size === size && prev.info ? prev.info
+        : first.broken ? null : await sniff(first.isSymlink ? first.target : first.path, path.extname(g.name).toLowerCase());
+      const byName = parseName(g.name);
       found[mid] = {
         id: mid, name: g.name, dir: g.dir, sourceId: src.id,
-        files: g.files.map((f) => f.path), size,
+        files: g.files.map((f) => f.path), size, info,
         format: path.extname(g.name).slice(1).toLowerCase(),
-        ...parseName(g.name),
+        quant: info?.quant || byName.quant, params: info?.params || byName.params,
+        arch: info?.arch || null,
         isLink: g.files.every((f) => f.isSymlink),
         linkTarget: first.target, broken: g.files.some((f) => f.broken),
         hardlinked: g.files.some((f) => f.nlink > 1),
@@ -105,9 +115,32 @@ async function scanAll(store) {
       };
     }
   }
-  db.models = found;
+  for (const [mid, m] of Object.entries(db.models)) if (m.sourceId === src.id) delete db.models[mid];
+  Object.assign(db.models, found);
   store.save();
   return Object.keys(found).length;
+}
+
+async function scanAll(store) {
+  let n = 0;
+  for (const src of store.db.sources) n += await scanSource(store, src);
+  // remove modelos de locais que não existem mais
+  const ids = new Set(store.db.sources.map((s) => s.id));
+  for (const [mid, m] of Object.entries(store.db.models)) if (!ids.has(m.sourceId)) delete store.db.models[mid];
+  store.save();
+  return n;
+}
+
+// procura, no catálogo, um arquivo idêntico (outro arquivo físico) ao modelo informado
+async function findDuplicateOf(db, model) {
+  if (model.broken || model.files.length !== 1) return null;
+  const mine = await sampleHash(model.files[0], model.size).catch(() => null);
+  if (!mine) return null;
+  for (const o of Object.values(db.models)) {
+    if (o.id === model.id || o.size !== model.size || o.files.length !== 1 || o.fileIds[0] === model.fileIds[0]) continue;
+    if ((await sampleHash(o.files[0], o.size).catch(() => null)) === mine) return { id: o.id, path: o.files[0] };
+  }
+  return null;
 }
 
 // ---------- duplicatas (mesmo tamanho + hash amostrado) ----------
@@ -176,6 +209,7 @@ async function createLink(store, { modelId, destDir, type, subfolder }) {
       const linkPath = path.join(dest, path.basename(src));
       if (norm(linkPath).toLowerCase() === norm(real).toLowerCase()) throw httpError(400, 'Origem e destino são o mesmo arquivo.');
       if (await exists(linkPath)) throw httpError(409, `Já existe um arquivo em ${linkPath}`);
+      store.ignoreFor?.(linkPath); // o watcher não deve tratar o link como download novo
       try {
         if (type === 'symlink') await fsp.symlink(real, linkPath, 'file');
         else await fsp.link(real, linkPath);
@@ -254,6 +288,12 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
   const store = createStore(dataDir);
   const { db } = store;
 
+  const clients = new Set();
+  const emit = (evt) => { for (const c of clients) c.write(`data: ${JSON.stringify(evt)}\n\n`); };
+  const watcher = createWatcher(store, { MODEL_EXT, MIN_SIZE, scanSource: (src) => scanSource(store, src), findDuplicateOf: (m) => findDuplicateOf(db, m) }, emit);
+  store.ignoreFor = watcher.ignoreFor;
+  watcher.sync();
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
@@ -266,10 +306,24 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
         const r = url.pathname.slice(5);
         const m = req.method;
 
+        if (m === 'GET' && r === 'events') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+          res.write(': ok\n\n');
+          clients.add(res);
+          req.on('close', () => clients.delete(res));
+          return;
+        }
+        if (m === 'POST' && r.startsWith('inbox/')) {
+          const [, iid] = r.split('/');
+          if (iid === 'clear') db.inbox = [];
+          else { const it = db.inbox.find((i) => i.id === iid); if (it) it.status = 'seen'; }
+          store.save();
+          return send(200, { ok: true });
+        }
         if (m === 'GET' && r === 'state') {
           const links = await Promise.all(db.links.map(async (l) => ({ ...l, status: await linkStatus(l) })));
           const models = Object.values(db.models).map((x) => ({ ...x, ...(db.meta[x.id] || {}) }));
-          return send(200, { sources: db.sources, models, links, presets: presets(), platform: process.platform });
+          return send(200, { inbox: db.inbox, watching: watcher.watching(), sources: db.sources, models, links, presets: presets(), platform: process.platform });
         }
         if (m === 'POST' && r === 'sources') {
           const b = await readBody(req);
@@ -277,14 +331,21 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
           const st = await fsp.stat(p).catch(() => null);
           if (!st || !st.isDirectory()) throw httpError(400, 'Pasta não encontrada.');
           if (db.sources.some((s) => s.path.toLowerCase() === p.toLowerCase())) throw httpError(409, 'Pasta já cadastrada.');
-          db.sources.push({ id: id(p), label: b.label || path.basename(p), path: p });
-          store.save();
+          db.sources.push({ id: id(p), label: b.label || path.basename(p), path: p, watch: true });
+          store.save(); watcher.sync();
+          return send(200, { ok: true });
+        }
+        if (m === 'PATCH' && r.startsWith('sources/')) {
+          const src = db.sources.find((s) => s.id === r.split('/')[1]);
+          if (!src) throw httpError(404, 'Local não encontrado.');
+          src.watch = !!(await readBody(req)).watch;
+          store.save(); watcher.sync();
           return send(200, { ok: true });
         }
         if (m === 'DELETE' && r.startsWith('sources/')) {
           const sid = r.split('/')[1];
           db.sources = db.sources.filter((s) => s.id !== sid);
-          store.save();
+          store.save(); watcher.sync();
           return send(200, { ok: true });
         }
         if (m === 'POST' && r === 'scan') return send(200, { count: await scanAll(store) });
@@ -315,6 +376,7 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
   });
 
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(port, '127.0.0.1', ok); });
+  server.on('close', () => { watcher.stop(); for (const c of clients) c.end(); });
   return { server, port: server.address().port };
 }
 
