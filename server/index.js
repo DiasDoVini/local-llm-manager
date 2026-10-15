@@ -6,6 +6,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { sniff } = require('./sniff');
 const { createWatcher } = require('./watcher');
+const mover = require('./mover');
 
 const MODEL_EXT = new Set(['.gguf', '.safetensors', '.bin', '.pt', '.pth', '.onnx', '.ckpt', '.ggml', '.mlmodel', '.tflite']);
 const MIN_SIZE = 5 * 1024 * 1024; // ignora arquivos pequenos (configs, tokenizers)
@@ -32,8 +33,9 @@ function presets() {
 function createStore(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, 'catalog.json');
-  let db = { sources: [], models: {}, meta: {}, links: [], inbox: [] };
+  let db = { sources: [], models: {}, meta: {}, links: [], inbox: [], settings: { unifiedRoot: null, autoMove: false, linkMode: 'auto' } };
   try { db = { ...db, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; } catch {}
+  db.settings = { unifiedRoot: null, autoMove: false, linkMode: 'auto', ...(db.settings || {}) };
   const save = () => fs.writeFileSync(file, JSON.stringify(db, null, 2));
   return { db, save };
 }
@@ -86,10 +88,30 @@ function groupFiles(files) {
 }
 
 // Varre um local e substitui no catálogo os modelos que pertencem a ele.
+async function scanDirKind(store, src) {
+  const found = {};
+  const mk = async (p, name, managed) => {
+    const lst = await fsp.lstat(p);
+    const isLink = lst.isSymbolicLink();
+    let real = p; if (isLink) { try { real = await fsp.realpath(p); } catch { return; } }
+    const size = await mover.treeSize(real).catch(() => 0);
+    const mid = id(p);
+    found[mid] = { id: mid, name, dir: managed ? p : path.dirname(p), path: p, sourceId: src.id, files: [], fileIds: [real],
+      size, format: managed ? 'gerenciado' : 'pasta', isDir: !managed, managed: !!managed, isLink, linkTarget: isLink ? real : null,
+      broken: false, hardlinked: false, quant: null, params: null, arch: null, info: { kind: managed ? 'managed' : 'dir' }, mtime: lst.mtimeMs };
+  };
+  if (src.kind === 'managed') await mk(src.path, src.label, true);
+  else for (const e of await fsp.readdir(src.path, { withFileTypes: true }).catch(() => [])) {
+    if (e.isDirectory() || e.isSymbolicLink()) await mk(path.join(src.path, e.name), e.name, false);
+  }
+  return found;
+}
+
 async function scanSource(store, src) {
   const { db } = store;
-  const found = {};
-  {
+  let found = {};
+  if (src.kind === 'dirs' || src.kind === 'managed') found = await scanDirKind(store, src);
+  else {
     const files = [];
     await walk(src.path, files);
     for (const g of groupFiles(files)) {
@@ -194,7 +216,10 @@ async function createLink(store, { modelId, destDir, type, subfolder }) {
   const model = db.models[modelId];
   if (!model) throw httpError(404, 'Modelo não encontrado. Faça um novo scan.');
   if (!destDir) throw httpError(400, 'Informe a pasta de destino.');
-  if (!['symlink', 'hardlink'].includes(type)) throw httpError(400, 'Tipo de link inválido.');
+  if (model.managed) throw httpError(400, 'Store gerenciado: não é possível criar links.');
+  if (model.isDir) type = 'junction';
+  if (!['symlink', 'hardlink', 'junction'].includes(type)) throw httpError(400, 'Tipo de link inválido.');
+  if (type === 'junction' && !model.isDir) throw httpError(400, 'Junction só serve para modelos que são pastas.');
   let dest = norm(destDir);
   if (subfolder) {
     if (subfolder.split(/[\\/]/).includes('..') || path.isAbsolute(subfolder)) throw httpError(400, 'Subpasta inválida.');
@@ -203,7 +228,7 @@ async function createLink(store, { modelId, destDir, type, subfolder }) {
   await fsp.mkdir(dest, { recursive: true });
   const made = [];
   try {
-    for (const src of model.files) {
+    for (const src of (model.isDir ? [model.path] : model.files)) {
       // resolve para o arquivo real, evitando cadeias de links
       const real = await fsp.realpath(src);
       const linkPath = path.join(dest, path.basename(src));
@@ -211,7 +236,8 @@ async function createLink(store, { modelId, destDir, type, subfolder }) {
       if (await exists(linkPath)) throw httpError(409, `Já existe um arquivo em ${linkPath}`);
       store.ignoreFor?.(linkPath); // o watcher não deve tratar o link como download novo
       try {
-        if (type === 'symlink') await fsp.symlink(real, linkPath, 'file');
+        if (type === 'junction') await fsp.symlink(real, linkPath, 'junction');
+        else if (type === 'symlink') await fsp.symlink(real, linkPath, 'file');
         else await fsp.link(real, linkPath);
       } catch (e) {
         if (e.code === 'EPERM' || e.code === 'EACCES') {
@@ -228,7 +254,7 @@ async function createLink(store, { modelId, destDir, type, subfolder }) {
     for (const m of made) await fsp.unlink(m.linkPath).catch(() => {});
     throw e;
   }
-  const rec = { id: id(modelId + dest + Date.now()), modelId, modelName: model.name, type, createdAt: Date.now(), items: made };
+  const rec = { id: id(modelId + dest + Date.now()), origin: 'link', modelId, modelName: model.name, type, createdAt: Date.now(), items: made };
   db.links.push(rec);
   store.save();
   return rec;
@@ -238,6 +264,7 @@ async function removeLink(store, linkId) {
   const { db } = store;
   const rec = db.links.find((l) => l.id === linkId);
   if (!rec) throw httpError(404, 'Link não encontrado.');
+  if (rec.origin === 'move') throw httpError(400, 'Esta é uma movimentação; use Desfazer.');
   for (const it of rec.items) {
     try {
       const st = await fsp.lstat(it.linkPath);
@@ -290,8 +317,10 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
 
   const clients = new Set();
   const emit = (evt) => { for (const c of clients) c.write(`data: ${JSON.stringify(evt)}\n\n`); };
-  const watcher = createWatcher(store, { MODEL_EXT, MIN_SIZE, scanSource: (src) => scanSource(store, src), findDuplicateOf: (m) => findDuplicateOf(db, m) }, emit);
+  const watcher = createWatcher(store, { MODEL_EXT, MIN_SIZE, scanSource: (src) => scanSource(store, src), findDuplicateOf: (m) => findDuplicateOf(db, m),
+    autoMove: async (m) => { const rec = await mover.moveModel(store, m, { linkMode: db.settings.linkMode }, caps, watcher.ignoreFor); await scanAll(store); return rec; } }, emit);
   store.ignoreFor = watcher.ignoreFor;
+  const caps = { symlink: await mover.detectSymlink(dataDir) };
   watcher.sync();
 
   const server = http.createServer(async (req, res) => {
@@ -323,7 +352,38 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
         if (m === 'GET' && r === 'state') {
           const links = await Promise.all(db.links.map(async (l) => ({ ...l, status: await linkStatus(l) })));
           const models = Object.values(db.models).map((x) => ({ ...x, ...(db.meta[x.id] || {}) }));
-          return send(200, { inbox: db.inbox, watching: watcher.watching(), sources: db.sources, models, links, presets: presets(), platform: process.platform });
+          return send(200, { settings: db.settings, caps, categories: mover.CATEGORIES, inbox: db.inbox, watching: watcher.watching(), sources: db.sources, models, links, presets: presets(), platform: process.platform });
+        }
+        if (m === 'POST' && r === 'settings') {
+          const b = await readBody(req);
+          if (b.unifiedRoot) {
+            const root = norm(b.unifiedRoot);
+            if (!fs.existsSync(path.parse(root).root)) throw httpError(400, 'Disco não encontrado.');
+            await mover.ensureSkeleton(root);
+            db.settings.unifiedRoot = root;
+            if (!db.sources.some((s) => s.path.toLowerCase() === root.toLowerCase()))
+              db.sources.push({ id: id(root), label: 'Pasta unificada', path: root, watch: true, kind: 'files' });
+          }
+          if (typeof b.autoMove === 'boolean') db.settings.autoMove = b.autoMove;
+          if (['auto', 'symlink', 'hardlink', 'junction'].includes(b.linkMode)) db.settings.linkMode = b.linkMode;
+          store.save(); watcher.sync();
+          return send(200, db.settings);
+        }
+        if (m === 'POST' && (r === 'moves/plan' || r === 'moves')) {
+          const b = await readBody(req);
+          const model = db.models[b.modelId];
+          if (!model) throw httpError(404, 'Modelo não encontrado. Faça um novo scan.');
+          const opts = { category: b.category, linkMode: b.linkMode || db.settings.linkMode };
+          if (r === 'moves/plan') return send(200, { ...mover.plan(store, model, opts, caps), size: model.size });
+          const rec = await mover.moveModel(store, model, opts, caps, watcher.ignoreFor);
+          const it = db.inbox.find((i) => i.modelId === model.id); if (it) it.status = 'moved';
+          await scanAll(store);
+          return send(200, rec);
+        }
+        if (m === 'POST' && r.startsWith('moves/') && r.endsWith('/undo')) {
+          await mover.undoMove(store, r.split('/')[1], watcher.ignoreFor);
+          await scanAll(store);
+          return send(200, { ok: true });
         }
         if (m === 'POST' && r === 'sources') {
           const b = await readBody(req);
@@ -331,7 +391,7 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
           const st = await fsp.stat(p).catch(() => null);
           if (!st || !st.isDirectory()) throw httpError(400, 'Pasta não encontrada.');
           if (db.sources.some((s) => s.path.toLowerCase() === p.toLowerCase())) throw httpError(409, 'Pasta já cadastrada.');
-          db.sources.push({ id: id(p), label: b.label || path.basename(p), path: p, watch: true });
+          db.sources.push({ id: id(p), label: b.label || path.basename(p), path: p, watch: true, kind: ['dirs', 'managed'].includes(b.kind) ? b.kind : 'files' });
           store.save(); watcher.sync();
           return send(200, { ok: true });
         }
@@ -352,7 +412,7 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
         if (m === 'PATCH' && r.startsWith('models/')) {
           const mid = r.split('/')[1];
           const b = await readBody(req);
-          db.meta[mid] = { ...(db.meta[mid] || {}), notes: String(b.notes ?? ''), tags: Array.isArray(b.tags) ? b.tags.map(String) : [] };
+          db.meta[mid] = { ...(db.meta[mid] || {}), tier: ['hot', 'cold'].includes(b.tier) ? b.tier : '', notes: String(b.notes ?? ''), tags: Array.isArray(b.tags) ? b.tags.map(String) : [] };
           store.save();
           return send(200, { ok: true });
         }

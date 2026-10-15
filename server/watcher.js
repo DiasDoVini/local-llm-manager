@@ -13,8 +13,8 @@ function createWatcher(store, core, emit) {
   const pending = new Map(); // arquivo -> { size, stable }
   const ignore = new Map();  // arquivo -> expira em (links criados por nós)
 
-  function ignoreFor(file, ms = 15000) { ignore.set(path.resolve(file).toLowerCase(), Date.now() + ms); }
-  const isIgnored = (f) => (ignore.get(f.toLowerCase()) || 0) > Date.now();
+  function ignoreFor(file, ms = 600000) { ignore.set(path.resolve(file).toLowerCase(), Date.now() + ms); }
+  const isIgnored = (f) => { const l = f.toLowerCase(), now = Date.now(); for (const [k, exp] of ignore) { if (exp < now) ignore.delete(k); else if (l === k || l.startsWith(k + path.sep)) return true; } return false; };
 
   function onChange(src, rel) {
     if (!rel) return;
@@ -64,11 +64,16 @@ function createWatcher(store, core, emit) {
     db.inbox = db.inbox.slice(0, 100);
     store.save();
     emit({ type: 'model-detected', item });
+    const root = db.settings.unifiedRoot;
+    if (db.settings.autoMove && root && !require('./mover').isInside(full, root)) {
+      try { await core.autoMove(model); item.status = 'moved'; store.save(); emit({ type: 'model-moved', item }); }
+      catch (e) { item.moveError = e.message; store.save(); emit({ type: 'move-failed', item }); }
+    }
   }
 
   // abre/fecha watchers conforme a lista de locais
   function sync() {
-    const wanted = new Map(db.sources.filter((s) => s.watch !== false).map((s) => [s.id, s]));
+    const wanted = new Map(db.sources.filter((s) => s.watch !== false && s.kind !== 'managed' && s.kind !== 'dirs').map((s) => [s.id, s]));
     for (const [sid, h] of handles) {
       if (!wanted.has(sid) || handles.get(sid).path !== wanted.get(sid).path) { h.w.close(); handles.delete(sid); }
     }

@@ -2,7 +2,7 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtSize = (b) => b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(0) + ' MB';
 
-let state = { sources: [], models: [], links: [], presets: [], inbox: [] };
+let state = { sources: [], models: [], links: [], presets: [], inbox: [], settings: {}, caps: {}, categories: [] };
 let tab = 'models';
 let filter = { q: '', source: '', format: '', sort: 'name', dir: 1 };
 
@@ -56,12 +56,12 @@ function viewModels() {
     ${list.length ? `<table><thead><tr>${th('name', 'Modelo')}${th('quant', 'Quant.')}${th('params', 'Params')}${th('size', 'Tamanho', 'num')}<th>Local</th><th></th></tr></thead><tbody>
     ${list.map((m) => `<tr>
       <td><b>${esc(m.name)}</b> ${m.files.length > 1 ? `<span class="tag">${m.files.length} partes</span>` : ''}
-        ${m.isLink ? '<span class="tag link">symlink</span>' : ''}${m.hardlinked && !m.isLink ? '<span class="tag link">hardlink</span>' : ''}${m.broken ? '<span class="tag bad">quebrado</span>' : ''}
+        ${m.isLink ? '<span class="tag link">link</span>' : ''}${m.isDir ? '<span class="tag">pasta</span>' : ''}${m.managed ? '<span class="tag warn">gerenciado</span>' : ''}${m.tier ? `<span class="tag">${m.tier === 'hot' ? '🔥 hot' : '❄ cold'}</span>` : ''}${m.hardlinked && !m.isLink ? '<span class="tag link">hardlink</span>' : ''}${m.broken ? '<span class="tag bad">quebrado</span>' : ''}
         ${(m.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
         <div class="path">${esc(m.dir)}</div>${m.notes ? `<div class="hint">${esc(m.notes)}</div>` : ''}</td>
       <td>${esc(m.quant || '—')}${m.arch ? ` <span class="tag">${esc(m.arch)}</span>` : ''}</td><td>${esc(m.params || '—')}</td><td class="num">${fmtSize(m.size)}</td>
       <td>${esc(src[m.sourceId] || '')}</td>
-      <td class="num"><button data-link="${m.id}" ${m.broken ? 'disabled' : ''}>Criar link…</button> <button data-edit="${m.id}">Notas</button></td></tr>`).join('')}
+      <td class="num">${state.settings.unifiedRoot && !m.managed && !m.isLink ? `<button data-move="${m.id}">Mover…</button> ` : ''}<button data-link="${m.id}" ${m.broken || m.managed ? 'disabled' : ''}>Criar link…</button> <button data-edit="${m.id}">Notas</button></td></tr>`).join('')}
     </tbody></table>` : `<div class="empty">${state.sources.length ? 'Nenhum modelo encontrado. Clique em Escanear.' : 'Comece cadastrando pastas na aba Locais.'}</div>`}`;
   $('#q').oninput = (e) => { filter.q = e.target.value; const p = e.target.selectionStart; viewModels(); $('#q').focus(); $('#q').setSelectionRange(p, p); };
   $('#fs').onchange = (e) => { filter.source = e.target.value; viewModels(); };
@@ -70,6 +70,7 @@ function viewModels() {
     filter.dir = filter.sort === h.dataset.sort ? -filter.dir : 1; filter.sort = h.dataset.sort; viewModels();
   }));
   document.querySelectorAll('[data-link]').forEach((b) => (b.onclick = () => linkDialog(b.dataset.link)));
+  document.querySelectorAll('[data-move]').forEach((b) => (b.onclick = () => moveDialog(b.dataset.move)));
   document.querySelectorAll('[data-edit]').forEach((b) => (b.onclick = () => editDialog(b.dataset.edit)));
 }
 
@@ -84,8 +85,9 @@ function viewInbox() {
       ${i.duplicateOf ? `<span class="tag warn">duplicata de ${esc(i.duplicateOf.path)}</span>` : ''}
       <div class="path">${esc(i.path)}</div></div>
       <span class="hint">${fmtSize(i.size)} · ${new Date(i.detectedAt).toLocaleString()}</span>
-      ${i.status === 'new' ? `<button data-seen="${i.id}">Ok</button>` : ''}</div></div>`).join('')}` : '<div class="empty">Nada novo. Quando um modelo terminar de baixar em uma pasta vigiada, ele aparece aqui.</div>';
+      ${i.moveError ? `<span class="tag bad" title="${esc(i.moveError)}">falha ao mover</span>` : ''}${i.status === 'moved' ? '<span class="tag ok">movido</span>' : state.settings.unifiedRoot && state.models.some((m) => m.id === i.modelId) ? `<button data-move="${i.modelId}">Mover…</button>` : ''} ${i.status === 'new' ? `<button data-seen="${i.id}">Ok</button>` : ''}</div></div>`).join('')}` : '<div class="empty">Nada novo. Quando um modelo terminar de baixar em uma pasta vigiada, ele aparece aqui.</div>';
   const c = $('#clr'); if (c) c.onclick = guard(async () => { await api('inbox/clear', 'POST'); await load(); });
+  document.querySelectorAll('[data-move]').forEach((b) => (b.onclick = () => moveDialog(b.dataset.move)));
   document.querySelectorAll('[data-seen]').forEach((b) => (b.onclick = guard(async () => { await api('inbox/' + b.dataset.seen, 'POST'); await load(); })));
 }
 
@@ -94,31 +96,54 @@ function viewSources() {
   const known = new Set(state.sources.map((s) => s.path.toLowerCase()));
   const sug = state.presets.filter((p) => !known.has(p.path.toLowerCase()));
   $('#view').innerHTML = `
+    <div class="card"><b>Pasta unificada</b>
+      <div class="hint">Para onde os modelos são movidos; no lugar de origem fica um link, então as ferramentas continuam enxergando o arquivo.</div>
+      <div style="display:flex;gap:8px;margin-top:8px"><input id="ur" class="grow" placeholder="ex.: D:\\AI\\models" value="${esc(state.settings.unifiedRoot || '')}"><button id="urok" class="primary">${state.settings.unifiedRoot ? 'Alterar' : 'Configurar'}</button></div>
+      <label style="display:flex;gap:6px;align-items:center;margin-top:10px"><input type="checkbox" id="am" style="width:auto" ${state.settings.autoMove ? 'checked' : ''}> Mover automaticamente novos downloads (sem perguntar)</label>
+      <label>Tipo de link ao mover</label><select id="lm"><option value="auto">Automático (recomendado)</option><option value="symlink">Symlink de arquivo</option><option value="junction">Junction (pasta do modelo)</option><option value="hardlink">Hardlink (mesmo disco)</option></select>
+      <div class="hint">${state.caps.symlink ? 'Symlink de arquivo disponível neste PC.' : 'Symlink de arquivo indisponível (Modo de Desenvolvedor desligado). No modo automático uso hardlink no mesmo disco e junction entre discos.'}</div></div>
     <div class="bar"><button class="primary" id="add">Adicionar pasta…</button></div>
     <p class="hint">Cada local é uma pasta que o app varre em busca de modelos (.gguf, .safetensors…). Também serve como destino de links — cadastre a pasta de modelos de cada ferramenta (LM Studio, Modly, etc.).</p>
     ${sug.length ? `<div class="card"><b>Detectados neste computador</b>${sug.map((p) => `<div style="margin-top:8px"><button data-preset="${esc(p.path)}" data-label="${esc(p.label)}">+ ${esc(p.label)}</button> <span class="path">${esc(p.path)}</span></div>`).join('')}</div>` : ''}
-    ${state.sources.map((s) => `<div class="card"><div style="display:flex;gap:12px;align-items:center"><div class="grow"><b>${esc(s.label)}</b><div class="path">${esc(s.path)}</div></div>
+    ${state.sources.map((s) => `<div class="card"><div style="display:flex;gap:12px;align-items:center"><div class="grow"><b>${esc(s.label)}</b> ${s.kind === 'dirs' ? '<span class="tag">cada subpasta = 1 modelo</span>' : s.kind === 'managed' ? '<span class="tag warn">gerenciado</span>' : ''}<div class="path">${esc(s.path)}</div></div>
       <label style="margin:0;display:flex;gap:6px;align-items:center"><input type="checkbox" data-watch="${s.id}" ${s.watch !== false ? 'checked' : ''} style="width:auto"> Vigiar novos downloads</label><span class="hint">${state.models.filter((m) => m.sourceId === s.id).length} modelos</span><button class="danger" data-rm="${s.id}">Remover</button></div></div>`).join('')}`;
-  $('#add').onclick = guard(async () => { const p = await pickFolder('Escolha a pasta'); if (p) await addSource(p); });
-  document.querySelectorAll('[data-preset]').forEach((b) => (b.onclick = guard(() => addSource(b.dataset.preset, b.dataset.label))));
+  $('#lm').value = state.settings.linkMode;
+  $('#urok').onclick = guard(async () => { await api('settings', 'POST', { unifiedRoot: $('#ur').value.trim() }); toast('Pasta unificada configurada'); await doScan(); });
+  $('#am').onchange = guard(async (e) => { await api('settings', 'POST', { autoMove: e.target.checked }); await load(); });
+  $('#lm').onchange = guard(async (e) => { await api('settings', 'POST', { linkMode: e.target.value }); await load(); });
+  $('#add').onclick = guard(async () => { const p = await pickFolder('Escolha a pasta'); if (p) addSourceDialog(p); });
+  document.querySelectorAll('[data-preset]').forEach((b) => (b.onclick = guard(() => addSource(b.dataset.preset, b.dataset.label, b.dataset.label === 'Ollama' ? 'managed' : 'files'))));
   document.querySelectorAll('[data-watch]').forEach((c) => (c.onchange = guard(async () => { await api('sources/' + c.dataset.watch, 'PATCH', { watch: c.checked }); await load(); })));
   document.querySelectorAll('[data-rm]').forEach((b) => (b.onclick = guard(async () => { await api('sources/' + b.dataset.rm, 'DELETE'); await load(); })));
 }
-async function addSource(path, label) {
-  const dl = label || prompt('Nome deste local:', path.split(/[\\/]/).filter(Boolean).pop() || path);
-  if (dl === null) return;
-  await api('sources', 'POST', { path, label: dl });
+async function addSource(path, label, kind) {
+  await api('sources', 'POST', { path, label, kind });
   await doScan();
+}
+function addSourceDialog(path) {
+  openDlg(`<h2>Adicionar local</h2><div class="path">${esc(path)}</div>
+    <label>Nome</label><input id="sl" value="${esc(path.split(/[\\\\/]/).filter(Boolean).pop() || path)}">
+    <label>Como catalogar</label><select id="sk">
+      <option value="files">Arquivos de modelo (LM Studio, ComfyUI, Hugging Face…)</option>
+      <option value="dirs">Cada subpasta é um modelo (Modly e similares)</option>
+      <option value="managed">Store gerenciado — só catalogar, nunca mover (Ollama)</option></select>
+    <div class="row"><button id="c">Cancelar</button><button id="ok" class="primary">Adicionar</button></div>`);
+  $('#c').onclick = () => dlg.close();
+  $('#ok').onclick = guard(async () => { await addSource(path, $('#sl').value.trim(), $('#sk').value); dlg.close(); });
 }
 
 // ---------- Links ----------
 function viewLinks() {
   $('#view').innerHTML = state.links.length ? `<table><thead><tr><th>Modelo</th><th>Tipo</th><th>Destino</th><th>Estado</th><th></th></tr></thead><tbody>
-    ${state.links.map((l) => `<tr><td><b>${esc(l.modelName)}</b></td><td>${l.type}</td>
+    ${state.links.map((l) => `<tr><td><b>${esc(l.modelName)}</b></td><td>${l.type}${l.origin === 'move' ? ' <span class="tag link">movido</span>' : ''}</td>
       <td class="path">${l.items.map((i) => `${esc(i.linkPath)}<br>→ ${esc(i.realPath)}`).join('<br>')}</td>
       <td><span class="tag ${l.status === 'ok' ? 'ok' : 'bad'}">${l.status === 'ok' ? 'ok' : l.status === 'missing' ? 'ausente' : 'parcial'}</span></td>
-      <td class="num"><button class="danger" data-unlink="${l.id}">Remover link</button></td></tr>`).join('')}</tbody></table>`
+      <td class="num">${l.origin === 'move' ? `<button data-undo="${l.id}">Desfazer (trazer de volta)</button>` : `<button class="danger" data-unlink="${l.id}">Remover link</button>`}</td></tr>`).join('')}</tbody></table>`
     : '<div class="empty">Nenhum link criado ainda. Use “Criar link…” na aba Modelos.</div>';
+  document.querySelectorAll('[data-undo]').forEach((b) => (b.onclick = guard(async () => {
+    if (!confirm('Trazer o modelo de volta ao local original e remover o link?')) return;
+    b.disabled = true; await api('moves/' + b.dataset.undo + '/undo', 'POST'); toast('Modelo restaurado'); await load();
+  })));
   document.querySelectorAll('[data-unlink]').forEach((b) => (b.onclick = guard(async () => {
     if (!confirm('Remover o link? O arquivo original não é apagado.')) return;
     await api('links/' + b.dataset.unlink, 'DELETE'); toast('Link removido'); await doScan();
@@ -183,14 +208,36 @@ function linkDialog(mid) {
   });
 }
 
+async function moveDialog(mid, category, linkMode) {
+  const m = state.models.find((x) => x.id === mid);
+  let p, error = '';
+  try { p = await api('moves/plan', 'POST', { modelId: mid, category, linkMode }); } catch (e) { error = e.message; }
+  const cat = category || p?.category || (m.format === 'gguf' ? 'llm/gguf' : 'llm/safetensors');
+  openDlg(`<h2>Mover para a pasta unificada</h2><b>${esc(m.name)}</b> <span class="hint">${fmtSize(m.size)}</span>
+    <label>Categoria</label><select id="mc">${state.categories.map((c) => `<option ${c === cat ? 'selected' : ''}>${c}</option>`).join('')}</select>
+    <label>Tipo de link no lugar original</label><select id="ml">${['auto', 'hardlink', 'symlink', 'junction'].map((x) => `<option value="${x}" ${(linkMode || state.settings.linkMode) === x ? 'selected' : ''}>${x}</option>`).join('')}</select>
+    ${error ? `<div class="card" style="margin-top:12px;border-color:var(--bad)">${esc(error)}</div>` : `<div class="card" style="margin-top:12px">
+      <div><b>Link: ${p.mode}</b> · ${p.copy ? 'copia entre discos, confere o tamanho e só então troca o original pelo link' : 'mesmo disco: move instantaneamente'}</div>
+      ${p.items.map((i) => `<div class="path" style="margin-top:6px">${esc(i.orig)}<br>→ ${esc(i.dest)}${i.note ? ` <i>(${esc(i.note)})</i>` : ''}</div>`).join('')}</div>`}
+    <div class="row"><button id="c">Cancelar</button><button id="ok" class="primary" ${error ? 'disabled' : ''}>Mover</button></div>`);
+  $('#mc').onchange = () => moveDialog(mid, $('#mc').value, $('#ml').value);
+  $('#ml').onchange = () => moveDialog(mid, $('#mc').value, $('#ml').value);
+  $('#c').onclick = () => dlg.close();
+  $('#ok').onclick = guard(async () => {
+    $('#ok').disabled = true; $('#ok').textContent = 'Movendo…';
+    try { await api('moves', 'POST', { modelId: mid, category: $('#mc').value, linkMode: $('#ml').value }); dlg.close(); toast('Movido; link criado no lugar'); await doScan(); }
+    catch (e) { $('#ok').disabled = false; $('#ok').textContent = 'Mover'; throw e; }
+  });
+}
+
 function editDialog(mid) {
   const m = state.models.find((x) => x.id === mid);
   openDlg(`<h2>${esc(m.name)}</h2><label>Tags (separadas por vírgula)</label><input id="tags" value="${esc((m.tags || []).join(', '))}">
-    <label>Notas</label><input id="notes" value="${esc(m.notes || '')}" placeholder="ex.: bom para código, testado no Modly">
+    <label>Uso</label><select id="tier"><option value="">—</option><option value="hot" ${m.tier === 'hot' ? 'selected' : ''}>hot (em uso, manter em disco rápido)</option><option value="cold" ${m.tier === 'cold' ? 'selected' : ''}>cold (arquivo)</option></select><label>Notas</label><input id="notes" value="${esc(m.notes || '')}" placeholder="ex.: bom para código, testado no Modly">
     <div class="row"><button id="c">Cancelar</button><button id="ok" class="primary">Salvar</button></div>`);
   $('#c').onclick = () => dlg.close();
   $('#ok').onclick = guard(async () => {
-    await api('models/' + mid, 'PATCH', { notes: $('#notes').value, tags: $('#tags').value.split(',').map((t) => t.trim()).filter(Boolean) });
+    await api('models/' + mid, 'PATCH', { tier: $('#tier').value, notes: $('#notes').value, tags: $('#tags').value.split(',').map((t) => t.trim()).filter(Boolean) });
     dlg.close(); await load();
   });
 }
@@ -207,6 +254,8 @@ function listen() {
   const es = new EventSource('/api/events');
   es.onmessage = (e) => {
     const ev = JSON.parse(e.data);
+    if (ev.type === 'model-moved') { toast(`Movido para a pasta unificada: ${ev.item.name}`); load(); return; }
+    if (ev.type === 'move-failed') { toast(`Falha ao mover ${ev.item.name}: ${ev.item.moveError}`, true); load(); return; }
     if (ev.type !== 'model-detected') return;
     const i = ev.item;
     toast(`Novo modelo: ${i.name} (${fmtSize(i.size)})${i.duplicateOf ? ' — duplicata!' : ''}`);
