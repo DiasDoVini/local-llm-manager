@@ -1,0 +1,42 @@
+// English messages for errors raised by the server. Each has a stable `code`;
+// the UI translates by code (see public/i18n.js), so the language is a client choice.
+const MESSAGES = {
+  model_not_found: 'Model not found. Run a new scan.',
+  dest_required: 'Enter the destination folder.',
+  managed_no_links: 'Managed store: links cannot be created.',
+  invalid_link_type: 'Invalid link type.',
+  junction_dirs_only: 'Junctions only work for models that are folders.',
+  invalid_subfolder: 'Invalid subfolder.',
+  same_file: 'Source and destination are the same file.',
+  file_exists: 'A file already exists at {path}',
+  symlink_denied_win: 'Windows denied the symlink. Turn on "Developer Mode" (Settings > System > For developers) or run as administrator. Alternative: use a hardlink (same drive).',
+  hardlink_denied: 'Permission denied while creating the hardlink.',
+  hardlink_exdev: 'Hardlinks only work within the same drive/volume. Use a symlink.',
+  link_not_found: 'Link not found.',
+  is_move_use_undo: 'This entry is a move; use Undo.',
+  body_too_large: 'Request body too large',
+  invalid_host: 'Invalid host',
+  invalid_origin: 'Invalid origin',
+  disk_not_found: 'Drive not found.',
+  folder_not_found: 'Folder not found.',
+  folder_already_added: 'Folder already added.',
+  source_not_found: 'Location not found.',
+  route_not_found: 'Route not found',
+  configure_root: 'Set up the unified folder first.',
+  managed_no_move: 'This item is a store managed by another tool and cannot be moved.',
+  already_link: 'This model is already a link.',
+  already_in_root: 'The model is already in the unified folder.',
+  invalid_category: 'Invalid category.',
+  junction_needs_subfolder: 'A junction requires the model to be inside a subfolder of the location (not at its root). Use a symlink or hardlink.',
+  hardlink_same_disk: 'Hardlinks only work on the same drive. Use a symlink or junction.',
+  symlink_denied_dev: 'Symlink denied by Windows (Developer Mode is off). Use a junction or turn on Developer Mode.',
+  dest_exists: 'Something already exists at {path}',
+  size_check_after_copy: 'Size verification failed after the copy.',
+  not_a_link: '{path} is not a link; refusing to overwrite it.',
+  size_check_failed: 'Size verification failed.',
+  move_not_found: 'Move not found.',
+  note_whole_folder: 'the whole model folder will be moved',
+};
+const fmt = (code, params = {}) => (MESSAGES[code] || code).replace(/\{(\w+)\}/g, (_, k) => params[k] ?? '');
+const makeError = (status, code, params) => Object.assign(new Error(fmt(code, params)), { status, code, params, expose: true });
+module.exports = { MESSAGES, fmt, makeError };

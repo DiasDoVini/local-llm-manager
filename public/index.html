@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,18 +10,20 @@
 <header>
   <h1>Local LLM Manager</h1>
   <nav id="tabs">
-    <button data-tab="inbox">Novos <span id="badge"></span></button>
-    <button data-tab="models" class="active">Modelos</button>
-    <button data-tab="sources">Locais</button>
-    <button data-tab="links">Links</button>
-    <button data-tab="dups">Duplicados</button>
+    <button data-tab="inbox"><span data-i18n="tab.inbox">New</span> <span id="badge"></span></button>
+    <button data-tab="models" class="active"><span data-i18n="tab.models">Models</span></button>
+    <button data-tab="sources"><span data-i18n="tab.sources">Locations</span></button>
+    <button data-tab="links"><span data-i18n="tab.links">Links</span></button>
+    <button data-tab="dups"><span data-i18n="tab.dups">Duplicates</span></button>
   </nav>
-  <button id="scan" class="primary">Escanear</button>
+  <select id="lang" aria-label="Language"></select>
+  <button id="scan" class="primary" data-i18n="scan">Scan</button>
 </header>
 <div id="stats"></div>
 <main id="view"></main>
 <div id="toast"></div>
 <dialog id="dlg"></dialog>
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -56,13 +56,13 @@ async function sniff(file, ext) {
     fh = await fsp.open(file, 'r');
     if (ext === '.gguf') {
       const info = parseGguf(await readAt(fh, 0, 4 * 1024 * 1024));
-      return info || { kind: 'invalid', note: 'Cabeçalho GGUF inválido (arquivo incompleto ou corrompido?)' };
+      return info || { kind: 'invalid', note: 'Invalid GGUF header (incomplete or corrupted file?)' };
     }
     if (ext === '.safetensors') {
       const head = await readAt(fh, 0, 8);
       if (head.length < 8) return { kind: 'invalid' };
       const n = Number(head.readBigUInt64LE(0));
-      if (!n || n > 100 * 1024 * 1024) return { kind: 'invalid', note: 'Cabeçalho safetensors inválido' };
+      if (!n || n > 100 * 1024 * 1024) return { kind: 'invalid', note: 'Invalid safetensors header' };
       const json = JSON.parse((await readAt(fh, 8, n)).toString('utf8'));
       let count = 0; const dtypes = new Set();
       for (const [k, t] of Object.entries(json)) {
