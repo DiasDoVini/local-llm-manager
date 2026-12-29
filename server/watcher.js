@@ -67,7 +67,7 @@ function createWatcher(store, core, emit) {
     const root = db.settings.unifiedRoot;
     if (db.settings.autoMove && root && !require('./mover').isInside(full, root)) {
       try { await core.autoMove(model); item.status = 'moved'; store.save(); emit({ type: 'model-moved', item }); }
-      catch (e) { item.moveError = e.message; store.save(); emit({ type: 'move-failed', item }); }
+      catch (e) { item.moveError = e.message; item.moveErrorCode = e.code; item.moveErrorParams = e.params; store.save(); emit({ type: 'move-failed', item }); }
     }
   }
 

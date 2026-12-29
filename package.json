@@ -1,7 +1,7 @@
 {
   "name": "local-llm-manager",
   "version": "0.1.0",
-  "description": "Cataloga modelos de IA locais e cria links entre pastas sem duplicar arquivos",
+  "description": "Catalogs local AI models and links them between folders without duplicating files",
   "main": "electron/main.js",
   "scripts": {
     "start": "node server/cli.js",

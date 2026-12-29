@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { sniff } = require('./sniff');
 const { createWatcher } = require('./watcher');
 const mover = require('./mover');
+const { makeError, fmt, MESSAGES } = require('./messages');
 
 const MODEL_EXT = new Set(['.gguf', '.safetensors', '.bin', '.pt', '.pth', '.onnx', '.ckpt', '.ggml', '.mlmodel', '.tflite']);
 const MIN_SIZE = 5 * 1024 * 1024; // ignora arquivos pequenos (configs, tokenizers)
@@ -214,15 +215,15 @@ async function exists(p) { try { await fsp.lstat(p); return true; } catch { retu
 async function createLink(store, { modelId, destDir, type, subfolder }) {
   const { db } = store;
   const model = db.models[modelId];
-  if (!model) throw httpError(404, 'Modelo não encontrado. Faça um novo scan.');
-  if (!destDir) throw httpError(400, 'Informe a pasta de destino.');
-  if (model.managed) throw httpError(400, 'Store gerenciado: não é possível criar links.');
+  if (!model) throw httpError(404, 'model_not_found');
+  if (!destDir) throw httpError(400, 'dest_required');
+  if (model.managed) throw httpError(400, 'managed_no_links');
   if (model.isDir) type = 'junction';
-  if (!['symlink', 'hardlink', 'junction'].includes(type)) throw httpError(400, 'Tipo de link inválido.');
-  if (type === 'junction' && !model.isDir) throw httpError(400, 'Junction só serve para modelos que são pastas.');
+  if (!['symlink', 'hardlink', 'junction'].includes(type)) throw httpError(400, 'invalid_link_type');
+  if (type === 'junction' && !model.isDir) throw httpError(400, 'junction_dirs_only');
   let dest = norm(destDir);
   if (subfolder) {
-    if (subfolder.split(/[\\/]/).includes('..') || path.isAbsolute(subfolder)) throw httpError(400, 'Subpasta inválida.');
+    if (subfolder.split(/[\\/]/).includes('..') || path.isAbsolute(subfolder)) throw httpError(400, 'invalid_subfolder');
     dest = path.join(dest, ...subfolder.split(/[\\/]/).filter(Boolean));
   }
   await fsp.mkdir(dest, { recursive: true });
@@ -232,8 +233,8 @@ async function createLink(store, { modelId, destDir, type, subfolder }) {
       // resolve para o arquivo real, evitando cadeias de links
       const real = await fsp.realpath(src);
       const linkPath = path.join(dest, path.basename(src));
-      if (norm(linkPath).toLowerCase() === norm(real).toLowerCase()) throw httpError(400, 'Origem e destino são o mesmo arquivo.');
-      if (await exists(linkPath)) throw httpError(409, `Já existe um arquivo em ${linkPath}`);
+      if (norm(linkPath).toLowerCase() === norm(real).toLowerCase()) throw httpError(400, 'same_file');
+      if (await exists(linkPath)) throw httpError(409, 'file_exists', { path: linkPath });
       store.ignoreFor?.(linkPath); // o watcher não deve tratar o link como download novo
       try {
         if (type === 'junction') await fsp.symlink(real, linkPath, 'junction');
@@ -241,11 +242,9 @@ async function createLink(store, { modelId, destDir, type, subfolder }) {
         else await fsp.link(real, linkPath);
       } catch (e) {
         if (e.code === 'EPERM' || e.code === 'EACCES') {
-          throw httpError(403, type === 'symlink'
-            ? 'O Windows negou o symlink. Ative o "Modo de Desenvolvedor" (Configurações > Sistema > Para desenvolvedores) ou execute como administrador. Alternativa: use hardlink (mesmo disco).'
-            : 'Permissão negada ao criar hardlink.');
+          throw httpError(403, type === 'symlink' ? 'symlink_denied_win' : 'hardlink_denied');
         }
-        if (e.code === 'EXDEV') throw httpError(400, 'Hardlink só funciona dentro do mesmo disco/volume. Use symlink.');
+        if (e.code === 'EXDEV') throw httpError(400, 'hardlink_exdev');
         throw e;
       }
       made.push({ linkPath, realPath: real });
@@ -263,8 +262,8 @@ async function createLink(store, { modelId, destDir, type, subfolder }) {
 async function removeLink(store, linkId) {
   const { db } = store;
   const rec = db.links.find((l) => l.id === linkId);
-  if (!rec) throw httpError(404, 'Link não encontrado.');
-  if (rec.origin === 'move') throw httpError(400, 'Esta é uma movimentação; use Desfazer.');
+  if (!rec) throw httpError(404, 'link_not_found');
+  if (rec.origin === 'move') throw httpError(400, 'is_move_use_undo');
   for (const it of rec.items) {
     try {
       const st = await fsp.lstat(it.linkPath);
@@ -286,11 +285,11 @@ async function linkStatus(rec) {
 }
 
 // ---------- http ----------
-function httpError(status, message) { const e = new Error(message); e.status = status; return e; }
+const httpError = makeError;
 
 async function readBody(req) {
   let s = '';
-  for await (const c of req) { s += c; if (s.length > 1e6) throw httpError(413, 'Corpo grande demais'); }
+  for await (const c of req) { s += c; if (s.length > 1e6) throw httpError(413, 'body_too_large'); }
   return s ? JSON.parse(s) : {};
 }
 
@@ -330,8 +329,8 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
       if (url.pathname.startsWith('/api/')) {
         // proteção contra CSRF/DNS rebinding: só aceita Host local e Origin igual
         const host = (req.headers.host || '').split(':')[0];
-        if (!['127.0.0.1', 'localhost'].includes(host)) return send(403, { error: 'Host inválido' });
-        if (req.method !== 'GET' && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'Origem inválida' });
+        if (!['127.0.0.1', 'localhost'].includes(host)) return send(403, { error: fmt('invalid_host'), code: 'invalid_host' });
+        if (req.method !== 'GET' && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: fmt('invalid_origin'), code: 'invalid_origin' });
         const r = url.pathname.slice(5);
         const m = req.method;
 
@@ -358,7 +357,7 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
           const b = await readBody(req);
           if (b.unifiedRoot) {
             const root = norm(b.unifiedRoot);
-            if (!fs.existsSync(path.parse(root).root)) throw httpError(400, 'Disco não encontrado.');
+            if (!fs.existsSync(path.parse(root).root)) throw httpError(400, 'disk_not_found');
             await mover.ensureSkeleton(root);
             db.settings.unifiedRoot = root;
             if (!db.sources.some((s) => s.path.toLowerCase() === root.toLowerCase()))
@@ -372,7 +371,7 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
         if (m === 'POST' && (r === 'moves/plan' || r === 'moves')) {
           const b = await readBody(req);
           const model = db.models[b.modelId];
-          if (!model) throw httpError(404, 'Modelo não encontrado. Faça um novo scan.');
+          if (!model) throw httpError(404, 'model_not_found');
           const opts = { category: b.category, linkMode: b.linkMode || db.settings.linkMode };
           if (r === 'moves/plan') return send(200, { ...mover.plan(store, model, opts, caps), size: model.size });
           const rec = await mover.moveModel(store, model, opts, caps, watcher.ignoreFor);
@@ -389,15 +388,15 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
           const b = await readBody(req);
           const p = norm(b.path || '');
           const st = await fsp.stat(p).catch(() => null);
-          if (!st || !st.isDirectory()) throw httpError(400, 'Pasta não encontrada.');
-          if (db.sources.some((s) => s.path.toLowerCase() === p.toLowerCase())) throw httpError(409, 'Pasta já cadastrada.');
+          if (!st || !st.isDirectory()) throw httpError(400, 'folder_not_found');
+          if (db.sources.some((s) => s.path.toLowerCase() === p.toLowerCase())) throw httpError(409, 'folder_already_added');
           db.sources.push({ id: id(p), label: b.label || path.basename(p), path: p, watch: true, kind: ['dirs', 'managed'].includes(b.kind) ? b.kind : 'files' });
           store.save(); watcher.sync();
           return send(200, { ok: true });
         }
         if (m === 'PATCH' && r.startsWith('sources/')) {
           const src = db.sources.find((s) => s.id === r.split('/')[1]);
-          if (!src) throw httpError(404, 'Local não encontrado.');
+          if (!src) throw httpError(404, 'source_not_found');
           src.watch = !!(await readBody(req)).watch;
           store.save(); watcher.sync();
           return send(200, { ok: true });
@@ -420,7 +419,7 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
         if (m === 'DELETE' && r.startsWith('links/')) { await removeLink(store, r.split('/')[1]); return send(200, { ok: true }); }
         if (m === 'GET' && r === 'duplicates') return send(200, await findDuplicates(db));
         if (m === 'GET' && r === 'fs') return send(200, await listDir(url.searchParams.get('path') || ''));
-        return send(404, { error: 'Rota não encontrada' });
+        return send(404, { error: fmt('route_not_found'), code: 'route_not_found' });
       }
       // estáticos
       const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
@@ -431,7 +430,7 @@ async function start(port = 4317, dataDir = path.join(os.homedir(), '.local-llm-
       res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
       res.end(data);
     } catch (e) {
-      send(e.status || 500, { error: e.message });
+      send(e.status || 500, { error: e.message, code: e.code && MESSAGES[e.code] ? e.code : undefined, params: e.params });
     }
   });
 

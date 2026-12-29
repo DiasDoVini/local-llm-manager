@@ -1,11 +1,12 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const { makeError, fmt } = require('./messages');
 
 const CATEGORIES = ['llm/gguf', 'llm/safetensors', 'diffusion/checkpoints', 'diffusion/diffusion_models', 'diffusion/loras', 'diffusion/vae', 'diffusion/controlnet', 'diffusion/text_encoders', 'diffusion/upscalers', 'diffusion/embeddings', '3d', 'audio/tts', 'audio/stt', 'audio/music', 'vision', 'other'];
 const SKELETON = [...CATEGORIES.filter((c) => c !== 'other'), '_incoming', '_quarantine'];
 
-const err = (status, message) => Object.assign(new Error(message), { status, expose: true });
+const err = makeError;
 const lc = (p) => path.resolve(p).toLowerCase();
 const isInside = (child, parent) => { const c = lc(child), p = lc(parent); return c === p || c.startsWith(p + path.sep); };
 
@@ -47,13 +48,13 @@ async function detectSymlink(dir) {
 function plan(store, model, { category, linkMode }, caps) {
   const { db } = store;
   const root = db.settings.unifiedRoot;
-  if (!root) throw err(400, 'Configure a pasta unificada primeiro.');
-  if (model.managed) throw err(400, 'Este item é um store gerenciado por outra ferramenta e não pode ser movido.');
-  if (model.isLink) throw err(400, 'Este modelo já é um link.');
-  if (isInside(model.files[0] || model.path, root)) throw err(400, 'O modelo já está na pasta unificada.');
+  if (!root) throw err(400, 'configure_root');
+  if (model.managed) throw err(400, 'managed_no_move');
+  if (model.isLink) throw err(400, 'already_link');
+  if (isInside(model.files[0] || model.path, root)) throw err(400, 'already_in_root');
   const src = db.sources.find((s) => s.id === model.sourceId);
   category = category || defaultCategory(model);
-  if (!CATEGORIES.includes(category)) throw err(400, 'Categoria inválida.');
+  if (!CATEGORIES.includes(category)) throw err(400, 'invalid_category');
   const rootCat = path.join(root, ...category.split('/'));
 
   let mode = linkMode && linkMode !== 'auto' ? linkMode : null;
@@ -70,20 +71,20 @@ function plan(store, model, { category, linkMode }, caps) {
     const same = sameVolume(model.files[0], root);
     if (!mode) mode = same ? 'hardlink' : caps.symlink ? 'symlink' : parentIsRoot ? 'symlink' : 'junction';
     if (mode === 'junction') {
-      if (parentIsRoot) throw err(400, 'Junction exige que o modelo esteja dentro de uma subpasta do local (não na raiz). Use symlink ou hardlink.');
-      items.push({ orig: model.dir, dest: dest0, isDir: true, note: 'a pasta inteira do modelo será movida' });
+      if (parentIsRoot) throw err(400, 'junction_needs_subfolder');
+      items.push({ orig: model.dir, dest: dest0, isDir: true, note: fmt('note_whole_folder'), noteCode: 'note_whole_folder' });
     } else {
       for (const f of model.files) items.push({ orig: f, dest: path.join(dest0, path.basename(f)), isDir: false });
     }
-    if (mode === 'hardlink' && !same) throw err(400, 'Hardlink só funciona no mesmo disco. Use symlink ou junction.');
-    if (mode === 'symlink' && !caps.symlink) throw err(403, 'Symlink negado pelo Windows (Modo de Desenvolvedor desligado). Use junction ou ative o Modo de Desenvolvedor.');
+    if (mode === 'hardlink' && !same) throw err(400, 'hardlink_same_disk');
+    if (mode === 'symlink' && !caps.symlink) throw err(403, 'symlink_denied_dev');
   }
   return { mode, category, root, items, copy: !sameVolume(items[0].orig, root) };
 }
 
 // move 1 item e deixa o link no lugar; reverte tudo se algo falhar
 async function placeAndLink({ orig, dest, isDir }, mode, same) {
-  if (await exists(dest)) throw err(409, `Já existe algo em ${dest}`);
+  if (await exists(dest)) throw err(409, 'dest_exists', { path: dest });
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   const makeLink = async () => {
     if (mode === 'hardlink') await fsp.link(dest, orig);
@@ -99,7 +100,7 @@ async function placeAndLink({ orig, dest, isDir }, mode, same) {
   try {
     if (isDir) await fsp.cp(orig, part, { recursive: true, errorOnExist: true });
     else await fsp.copyFile(orig, part, fs.constants.COPYFILE_EXCL);
-    if ((await treeSize(orig)) !== (await treeSize(part))) throw err(500, 'Verificação de tamanho falhou após a cópia.');
+    if ((await treeSize(orig)) !== (await treeSize(part))) throw err(500, 'size_check_after_copy');
     await fsp.rename(part, dest);
   } catch (e) { await fsp.rm(part, { recursive: true, force: true }).catch(() => {}); throw e; }
   const bak = orig + '.llm-bak';
@@ -139,20 +140,20 @@ async function restore(item, mode) {
   const st = await fsp.lstat(orig).catch(() => null);
   if (st) {
     if (st.isSymbolicLink() || (mode === 'hardlink' && st.nlink > 1)) await fsp.unlink(orig).catch(() => fsp.rm(orig, { recursive: false }));
-    else throw err(409, `${orig} não é um link; não vou sobrescrever.`);
+    else throw err(409, 'not_a_link', { path: orig });
   }
   await fsp.mkdir(path.dirname(orig), { recursive: true });
   if (sameVolume(dest, orig)) { await fsp.rename(dest, orig); return; }
   const part = orig + '.partial';
   if (isDir) await fsp.cp(dest, part, { recursive: true }); else await fsp.copyFile(dest, part);
-  if ((await treeSize(dest)) !== (await treeSize(part))) { await fsp.rm(part, { recursive: true, force: true }); throw err(500, 'Verificação de tamanho falhou.'); }
+  if ((await treeSize(dest)) !== (await treeSize(part))) { await fsp.rm(part, { recursive: true, force: true }); throw err(500, 'size_check_failed'); }
   await fsp.rename(part, orig);
   await fsp.rm(dest, { recursive: true, force: true });
 }
 
 async function undoMove(store, linkId, ignoreFor) {
   const rec = store.db.links.find((l) => l.id === linkId && l.origin === 'move');
-  if (!rec) throw err(404, 'Movimentação não encontrada.');
+  if (!rec) throw err(404, 'move_not_found');
   for (const it of rec.items) { ignoreFor?.(it.linkPath); ignoreFor?.(it.realPath); await restore(it, rec.type); }
   store.db.links = store.db.links.filter((l) => l.id !== linkId);
   store.save();
